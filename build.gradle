@@ -1,0 +1,95 @@
+plugins {
+    id 'java-library'
+    id 'maven-publish'
+}
+
+// zest 의 mavenLocal 필터(com.seon 과 하위 그룹)를 그대로 통과하는 그룹
+group = 'com.seon'
+version = '1.0.0'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+    withSourcesJar()
+}
+
+repositories {
+    mavenCentral()
+}
+
+sourceSets {
+    springTest {
+        compileClasspath += sourceSets.main.output
+        runtimeClasspath += sourceSets.main.output
+    }
+}
+
+configurations {
+    springTestImplementation.extendsFrom testImplementation
+    springTestRuntimeOnly.extendsFrom testRuntimeOnly
+}
+
+dependencies {
+    // 자동 설정 컴파일용. 배포 jar 의 런타임 의존성은 0개
+    compileOnly platform('org.springframework.boot:spring-boot-dependencies:4.1.1')
+    compileOnly 'org.springframework.boot:spring-boot-autoconfigure'
+    compileOnly 'org.springframework.data:spring-data-redis'
+
+    testImplementation platform('org.junit:junit-bom:6.1.3')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+
+    springTestImplementation platform('org.springframework.boot:spring-boot-dependencies:4.1.1')
+    springTestImplementation 'org.springframework.boot:spring-boot-starter-data-redis'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+tasks.withType(Test).configureEach {
+    useJUnitPlatform()
+}
+
+def springTest = tasks.register('springTest', Test) {
+    description = 'Spring Data Redis(Lettuce) 호환 테스트'
+    group = 'verification'
+    testClassesDirs = sourceSets.springTest.output.classesDirs
+    classpath = sourceSets.springTest.runtimeClasspath
+    shouldRunAfter test
+}
+
+check {
+    dependsOn springTest
+}
+
+publishing {
+    repositories {
+        maven {
+            name = 'GitHubPackages'
+            url = uri('https://maven.pkg.github.com/Seon-07/seonMap')
+            credentials {
+                username = project.findProperty('gpr.user') ?: System.getenv('GITHUB_USERNAME')
+                password = project.findProperty('gpr.key') ?: System.getenv('GITHUB_TOKEN')
+            }
+        }
+    }
+    publications {
+        mavenJava(MavenPublication) {
+            artifactId = 'seonmap'
+            from components.java
+            pom {
+                name = 'seonMap'
+                description = 'Embedded Redis-compatible store for Spring Boot applications'
+                url = 'https://github.com/Seon-07/seonMap'
+                licenses {
+                    license {
+                        name = 'MIT License'
+                        url = 'https://opensource.org/license/mit'
+                    }
+                }
+            }
+        }
+    }
+}

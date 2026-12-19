@@ -1,0 +1,16 @@
+.DS_Store
+.gradle/
+build/
+out/
+*.class
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
+.idea/
+*.iml
+data/
+*.aof
+*.aof.lock
+*.aof.tmp
+*.log
+.env
+.env.*

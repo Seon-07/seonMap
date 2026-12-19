@@ -1,0 +1,44 @@
+{
+  "properties": [
+    {
+      "name": "seonmap.enabled",
+      "type": "java.lang.Boolean",
+      "description": "seonMap 을 앱과 함께 켤지 여부. 진짜 Redis 를 쓸 때는 false.",
+      "defaultValue": true
+    },
+    {
+      "name": "seonmap.host",
+      "type": "java.lang.String",
+      "description": "받을 주소. 내부 주소가 아니면 비밀번호가 필수.",
+      "defaultValue": "127.0.0.1"
+    },
+    {
+      "name": "seonmap.port",
+      "type": "java.lang.Integer",
+      "description": "받을 포트. 지정하지 않으면 spring.data.redis.port, 그것도 없으면 6379."
+    },
+    {
+      "name": "seonmap.password",
+      "type": "java.lang.String",
+      "description": "접속 비밀번호. 지정하지 않으면 spring.data.redis.password."
+    },
+    {
+      "name": "seonmap.persistence",
+      "type": "java.lang.Boolean",
+      "description": "데이터를 파일에 남길지 여부.",
+      "defaultValue": true
+    },
+    {
+      "name": "seonmap.file",
+      "type": "java.lang.String",
+      "description": "저장 파일 경로. 앱마다 달라야 한다.",
+      "defaultValue": "./data/seonmap.aof"
+    },
+    {
+      "name": "seonmap.max-clients",
+      "type": "java.lang.Integer",
+      "description": "동시에 받을 연결 수.",
+      "defaultValue": 1000
+    }
+  ]
+}
