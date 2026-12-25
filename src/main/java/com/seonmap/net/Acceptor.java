@@ -9,8 +9,9 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
-/** 연결을 받아 하나마다 가상 스레드를 붙인다. */
+/** 연결을 받아 하나마다 스레드를 붙인다. */
 public final class Acceptor implements AutoCloseable {
 
     private static final System.Logger LOGGER = System.getLogger("com.seonmap");
@@ -19,12 +20,17 @@ public final class Acceptor implements AutoCloseable {
     private final Engine engine;
     private final int maxClients;
     private final Set<Session> sessions = ConcurrentHashMap.newKeySet();
+    /** 모든 연결의 대기열에 쌓인 양. */
+    private final AtomicLong queued = new AtomicLong();
+    private final long share;
     private long nextId = 1;
 
     public Acceptor(ServerSocket server, Engine engine, int maxClients) {
         this.server = server;
         this.engine = engine;
         this.maxClients = maxClients;
+        // 연결이 가득 차도 각자의 몫을 더한 양이 합계 한도를 넘지 않게 한다
+        this.share = Math.min(1024 * 1024, Session.MAX_QUEUED / Math.max(1, maxClients));
         Thread.ofPlatform().daemon().name("seonmap-accept").start(this::accept);
     }
 
@@ -34,13 +40,23 @@ public final class Acceptor implements AutoCloseable {
             try {
                 socket = server.accept();
                 open(socket);
-            } catch (IOException e) {
-                closeQuietly(socket);
-                if (!server.isClosed()) {
-                    LOGGER.log(Level.WARNING, "연결을 받지 못했습니다", e);
-                    pause();
-                }
+            } catch (Throwable e) { // 여기서 새면 앱을 다시 켤 때까지 연결을 받지 못한다
+                reject(socket, e);
             }
+        }
+    }
+
+    private void reject(Socket socket, Throwable cause) {
+        try {
+            closeQuietly(socket);
+            if (!server.isClosed()) {
+                LOGGER.log(Level.WARNING, "연결을 받지 못했습니다", cause);
+            }
+        } catch (Throwable ignored) {
+            // 메모리가 부족하면 로그도 실패할 수 있다
+        }
+        if (!server.isClosed()) {
+            pause();
         }
     }
 
@@ -53,12 +69,25 @@ public final class Acceptor implements AutoCloseable {
         socket.setTcpNoDelay(true);
         socket.setKeepAlive(true);
         Session[] holder = new Session[1];
-        Session session = new Session(nextId++, engine, socket, () -> sessions.remove(holder[0]));
+        Session session = new Session(nextId++, engine, socket, queued, share, () -> sessions.remove(holder[0]));
         holder[0] = session;
         sessions.add(session);
-        Thread.ofVirtual().name("seonmap-client-" + session.id).start(session);
+        try {
+            // 앱의 가상 스레드가 synchronized 안에서 응답을 기다리면 캐리어가 모두 묶여(JDK 21~23) 가상 스레드로는 응답할 수 없다
+            Thread.ofPlatform().daemon().name("seonmap-client-" + session.id).start(session);
+        } catch (Throwable e) {
+            sessions.remove(session); // 남기면 받을 수 있는 연결 수가 줄어든다
+            throw e;
+        }
         if (server.isClosed()) {
             session.close(); // 종료와 겹쳐 close 가 놓친 연결
+        }
+    }
+
+    /** 쌓인 응답이 한도를 넘었으면 자리를 붙들고 있는 연결을 끊는다. 1초마다 불린다. */
+    public void closeStalled() {
+        if (queued.get() > Session.MAX_QUEUED) {
+            sessions.forEach(Session::closeIfStalled);
         }
     }
 

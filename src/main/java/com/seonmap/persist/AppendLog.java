@@ -10,6 +10,7 @@ import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.System.Logger.Level;
 import java.nio.channels.FileChannel;
@@ -20,12 +21,14 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 쓰기 명령을 RESP 형식으로 이어 쓰는 파일. 응답 전에 OS 로 넘기고 디스크 동기화는 1초마다 한다.
@@ -39,6 +42,14 @@ public final class AppendLog {
     private static final System.Logger LOGGER = System.getLogger("com.seonmap");
     private static final long REWRITE_MIN_SIZE = 64L * 1024 * 1024;
     private static final int CHUNK = 500;
+    private static final Set<PosixFilePermission> OWNER_ONLY = PosixFilePermissions.fromString("rw-------");
+    private static final long RETRY_MIN = TimeUnit.SECONDS.toNanos(1);
+    private static final long RETRY_MAX = TimeUnit.SECONDS.toNanos(30);
+
+    @FunctionalInterface
+    private interface Content {
+        void writeTo(OutputStream out) throws IOException;
+    }
 
     private final Path file;
     private final FileChannel lockChannel;
@@ -48,6 +59,9 @@ public final class AppendLog {
     private int currentDatabase = -1;
     private long size;
     private long baseSize;
+    /** 0 이면 직전의 다시 쓰기가 성공한 상태. */
+    private long retryDelay;
+    private long retryAt;
 
     public AppendLog(Path path) throws IOException {
         this.file = path.toAbsolutePath();
@@ -76,8 +90,15 @@ public final class AppendLog {
         return failed;
     }
 
+    /** 메모리와 파일이 어긋났을 수 있을 때 부른다. 파일 전체를 다시 쓸 때까지 쓰기를 거부한다. */
+    public void invalidate() {
+        failed = true;
+    }
+
+    /** 다시 쓰는 동안 모든 명령이 멈추므로 계속 실패하면 간격을 벌린다. */
     public boolean needsRewrite() {
-        return failed || (size > REWRITE_MIN_SIZE && size > baseSize * 2);
+        return (failed || (size > REWRITE_MIN_SIZE && size > baseSize * 2))
+                && (retryDelay == 0 || System.nanoTime() - retryAt >= 0);
     }
 
     /** 실패하면 false. 이후 쓰기는 거부되고, 파일 전체를 다시 쓰는 데 성공하면 풀린다. */
@@ -109,6 +130,9 @@ public final class AppendLog {
             failed = true;
             LOGGER.log(Level.ERROR, "seonMap 파일 쓰기 실패. 복구될 때까지 쓰기 명령을 거부합니다: " + file, e);
             return false;
+        } catch (RuntimeException | Error e) {
+            failed = true; // 넘겨받은 기록은 다시 오지 않는다
+            throw e;
         }
     }
 
@@ -133,30 +157,81 @@ public final class AppendLog {
         Path temp = sibling(".tmp");
         try {
             Files.deleteIfExists(temp);
-            createPrivate(temp); // 로그인 토큰이 들어갈 수 있어 소유자만 읽게 한다
-            try (FileOutputStream raw = new FileOutputStream(temp.toFile())) {
+            create(temp, raw -> {
                 OutputStream buffered = new BufferedOutputStream(raw, 64 * 1024);
                 for (Database db : databases) {
                     snapshot(buffered, db);
                 }
                 buffered.flush();
-                raw.getFD().sync();
-            }
+            });
+            // 여기부터는 실패해도 임시 파일을 지우지 않는다. 한 번에 교체하지 못하는 파일시스템에서는 유일한 사본일 수 있다
             FileOutputStream previous = out;
             out = null;
             if (previous != null) {
                 previous.close();
             }
             move(temp);
+            currentDatabase = -1;
             out = new FileOutputStream(file.toFile(), true);
             size = Files.size(file);
             baseSize = size;
-            currentDatabase = -1;
             dirty = false;
             failed = false;
-        } catch (IOException e) {
+            retryDelay = 0;
+        } catch (Throwable e) {
             if (out == null) {
                 failed = true;
+            }
+            retryDelay = Math.clamp(retryDelay * 2, RETRY_MIN, RETRY_MAX);
+            retryAt = System.nanoTime() + retryDelay;
+            throw e;
+        }
+    }
+
+    /** 다시 쓰면서 버릴 끝부분을 옆에 남긴다. */
+    public Path keepTail(InputStream tail) throws IOException {
+        Path copy = damagedPath();
+        create(copy, tail::transferTo);
+        return copy;
+    }
+
+    /**
+     * 손상된 원본 전체를 다시 쓰기 전에 옆에 남긴다. 다시 쓰기는 원본을 고치지 않고 새 파일로 바꾸므로
+     * 하드링크만 걸어도 내용이 남는다. 복사하면 공간이 모자랄 때 복구할 방법이 없어진다.
+     */
+    public Path keepOriginal() throws IOException {
+        Path copy = damagedPath();
+        try {
+            Files.createLink(copy, file);
+            if (supportsPosix(copy)) {
+                Files.setPosixFilePermissions(copy, OWNER_ONLY);
+            }
+        } catch (IOException | UnsupportedOperationException e) { // 하드링크가 없는 파일시스템
+            Files.deleteIfExists(copy);
+            create(copy, raw -> Files.copy(file, raw));
+        }
+        return copy;
+    }
+
+    private Path damagedPath() {
+        long time = System.currentTimeMillis();
+        while (Files.exists(sibling(".damaged-" + time))) {
+            time++;
+        }
+        return sibling(".damaged-" + time);
+    }
+
+    /** 디스크까지 내린 새 파일을 만든다. 실패하면 쓰다 만 파일이 남은 공간을 차지하지 않게 지운다. */
+    private static void create(Path path, Content content) throws IOException {
+        createPrivate(path); // 로그인 토큰이 들어갈 수 있어 소유자만 읽게 한다
+        try (FileOutputStream raw = new FileOutputStream(path.toFile())) {
+            content.writeTo(raw);
+            raw.getFD().sync();
+        } catch (Throwable e) {
+            try {
+                Files.deleteIfExists(path);
+            } catch (Throwable ignored) {
+                // 원래 예외를 알리는 것이 먼저다
             }
             throw e;
         }
@@ -176,11 +251,15 @@ public final class AppendLog {
     }
 
     private static void createPrivate(Path path) throws IOException {
-        if (path.getFileSystem().supportedFileAttributeViews().contains("posix")) {
-            Files.createFile(path, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+        if (supportsPosix(path)) {
+            Files.createFile(path, PosixFilePermissions.asFileAttribute(OWNER_ONLY));
         } else {
             Files.createFile(path);
         }
+    }
+
+    private static boolean supportsPosix(Path path) {
+        return path.getFileSystem().supportedFileAttributeViews().contains("posix");
     }
 
     private static void select(OutputStream out, int database) throws IOException {

@@ -13,6 +13,7 @@ import java.util.concurrent.ThreadLocalRandom;
 final class SetCommands {
 
     private static final int MAX_RANDOM = 1_000_000;
+    private static final int LOG_CHUNK = 1000;
 
     private enum Operation { INTERSECT, UNION, DIFFERENCE }
 
@@ -102,9 +103,12 @@ final class SetCommands {
         if (!picked.isEmpty()) {
             picked.forEach(set::remove);
             c.changedCollection(c.arg(1), set.size());
-            List<Bytes> logged = new ArrayList<>(List.of(Bytes.of("SREM"), c.arg(1)));
-            logged.addAll(picked);
-            c.log(logged.toArray(new Bytes[0]));
+            // 한 명령으로 남기면 파일을 읽을 때의 인자 수 한도를 넘을 수 있다
+            for (int from = 0; from < picked.size(); from += LOG_CHUNK) {
+                List<Bytes> logged = new ArrayList<>(List.of(Bytes.of("SREM"), c.arg(1)));
+                logged.addAll(picked.subList(from, Math.min(from + LOG_CHUNK, picked.size())));
+                c.log(logged.toArray(new Bytes[0]));
+            }
         }
         if (single) {
             return picked.isEmpty() ? null : picked.getFirst();

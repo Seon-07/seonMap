@@ -1,6 +1,7 @@
 package com.seonmap.engine;
 
 import com.seonmap.engine.Command.Kind;
+import com.seonmap.net.RespReader;
 import com.seonmap.store.Bytes;
 import com.seonmap.store.Database;
 import com.seonmap.store.Database.Entry;
@@ -60,7 +61,11 @@ final class StringCommands {
                 c.put(c.arg(1), added);
                 return (long) added.length();
             }
-            byte[] joined = Arrays.copyOf(old.array(), Math.addExact(old.length(), added.length()));
+            // 더 길면 저장은 돼도 재시작할 때 파일을 읽지 못한다
+            if ((long) old.length() + added.length() > RespReader.MAX_BULK) {
+                throw new CommandException("ERR string exceeds maximum allowed size (proto-max-bulk-len)");
+            }
+            byte[] joined = Arrays.copyOf(old.array(), old.length() + added.length());
             System.arraycopy(added.array(), 0, joined, old.length(), added.length());
             c.replace(c.arg(1), new Bytes(joined));
             return (long) joined.length;

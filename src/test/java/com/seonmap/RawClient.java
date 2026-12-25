@@ -33,12 +33,26 @@ final class RawClient implements AutoCloseable {
 
     void send(String... args) throws IOException {
         ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-        RespWriter.command(buffer, Arrays.stream(args).map(Bytes::of).toArray(Bytes[]::new));
+        encode(buffer, args);
         sendRaw(buffer.toByteArray());
+    }
+
+    /** 여러 명령을 모아 sendRaw 로 한꺼번에 보낼 때 쓴다. */
+    static void encode(ByteArrayOutputStream buffer, String... args) throws IOException {
+        RespWriter.command(buffer, Arrays.stream(args).map(Bytes::of).toArray(Bytes[]::new));
     }
 
     void sendRaw(byte[] data) throws IOException {
         socket.getOutputStream().write(data);
+    }
+
+    /** 보내는 쪽만 닫는다. 응답은 계속 읽을 수 있다. */
+    void finishSending() throws IOException {
+        socket.shutdownOutput();
+    }
+
+    void skip(long bytes) throws IOException {
+        in.skipNBytes(bytes);
     }
 
     Object read() throws IOException {

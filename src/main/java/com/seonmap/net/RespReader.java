@@ -18,15 +18,25 @@ public final class RespReader {
         }
     }
 
-    private static final int MAX_BULK = 512 * 1024 * 1024;
+    public static final int MAX_BULK = 512 * 1024 * 1024;
     private static final int MAX_ARGS = 1024 * 1024;
 
-    private final BufferedInputStream in;
+    private static final class Buffer extends BufferedInputStream {
+        Buffer(InputStream in) {
+            super(in, 16 * 1024);
+        }
+
+        int remaining() {
+            return count - pos;
+        }
+    }
+
+    private final Buffer in;
     private int maxBulk = MAX_BULK;
     private int maxArgs = MAX_ARGS;
 
     public RespReader(InputStream in) {
-        this.in = new BufferedInputStream(in, 16 * 1024);
+        this.in = new Buffer(in);
     }
 
     /** 인증 전에는 큰 요청으로 메모리를 쓰지 못하게 줄인다. */
@@ -35,8 +45,14 @@ public final class RespReader {
         maxArgs = restricted ? 10 : MAX_ARGS;
     }
 
+    /** available 은 시스템 호출이라 읽어 둔 것이 없을 때만 부른다. */
     public boolean hasBuffered() throws IOException {
-        return in.available() > 0;
+        return in.remaining() > 0 || in.available() > 0;
+    }
+
+    /** 입력에서 미리 읽었지만 아직 해석하지 않은 바이트 수. */
+    public int buffered() {
+        return in.remaining();
     }
 
     /** 다음 명령. 명령 경계에서 입력이 끝나면 null, 중간에 끊기면 EOFException. 빈 명령은 길이 0 배열. */

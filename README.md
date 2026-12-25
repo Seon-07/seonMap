@@ -25,7 +25,7 @@ repositories {
 
 dependencies {
     implementation 'org.springframework.boot:spring-boot-starter-data-redis'
-    runtimeOnly 'com.seon:seonmap:1.0.0'
+    runtimeOnly 'com.seon:seonmap:1.0.1'
 }
 ```
 
@@ -38,28 +38,20 @@ spring:
       port: 6380
 ```
 
-### zest 에 붙이기
-
-1. `gradle/libs.versions.toml` 의 `[libraries]` 에 `seonmap = { module = "com.seon:seonmap", version = "1.0.0" }` 추가
-2. `apps/bootstrap/build.gradle` 에 `runtimeOnly libs.seonmap` 추가
-3. `docker-compose.yml` 의 `redis` 는 더 이상 필요 없다
-4. `.gitignore` 에 `data/` 추가
-
-루트 `build.gradle` 의 `repositories` 에 위의 seonMap 저장소도 추가한다. core 저장소 주소로는 받을 수 없다.
-
 ## 설정
 
 | 키 | 기본값 | 설명 |
 | :--- | :--- | :--- |
-| `seonmap.enabled` | `true` | 진짜 Redis 를 쓸 때는 `false` |
+| `seonmap.enabled` | 자동 | 지정하지 않으면 `spring.data.redis` 가 다른 서버를 가리킬 때만 꺼진다. `true` 면 항상 켜고 `false` 면 끈다 |
 | `seonmap.host` | `127.0.0.1` | 내부 주소가 아니면 비밀번호 필수 |
-| `seonmap.port` | `spring.data.redis.port`, 없으면 `6379` | |
+| `seonmap.port` | `spring.data.redis.port`, 없으면 `6379` | `0` 이면 빈 포트를 골라 클라이언트 설정에도 넣는다. `spring.data.redis.url` 과는 함께 쓸 수 없다 |
 | `seonmap.password` | `spring.data.redis.password` | |
 | `seonmap.persistence` | `true` | `false` 면 메모리에만 저장 |
 | `seonmap.file` | `./data/seonmap.aof` | 앱마다 달라야 한다 |
+| `seonmap.recover` | `false` | `true` 면 파일이 손상돼도 그 앞까지 살려서 켠다 |
 | `seonmap.max-clients` | `1000` | 동시 연결 수 |
 
-`spring.data.redis.url` 은 읽지 않는다. URL 로 설정했다면 `seonmap.port` 와 `seonmap.password` 를 따로 지정한다.
+`spring.data.redis` 의 `host` 나 `url` 이 내부 주소가 아니거나 `sentinel`, `cluster`, `masterreplica` 설정이 있으면 진짜 Redis 를 쓰는 것으로 보고 켜지 않는다. 그래도 켜려면 `seonmap.enabled=true` 나 `seonmap.host` 를 지정한다. `url` 에서는 호스트만 읽으므로 내부 주소를 URL 로 설정했다면 `seonmap.port` 와 `seonmap.password` 를 따로 지정한다.
 
 한 서버에 앱을 여러 개 띄우면 앱마다 포트와 파일을 다르게 지정한다. 컨테이너에서는 `seonmap.file` 이 있는 폴더를 볼륨으로 연결해야 재배포 후에도 데이터가 남는다.
 
@@ -68,8 +60,10 @@ spring:
 - 쓰기 명령을 파일에 추가한 뒤 응답하고, 1초마다 디스크에 동기화한다
 - 앱만 죽으면 응답한 쓰기는 남는다. 전원이 나가거나 OS 가 멈추면 최근 약 1초를 잃을 수 있다
 - 켤 때마다, 그리고 64MB 를 넘고 두 배로 커졌을 때 현재 데이터만 남기고 파일을 줄인다
-- 파일 끝이 잘렸으면 잘린 명령만 버린다. 중간이 손상됐으면 기동을 멈춘다
-- 디스크가 가득 차면 쓰기 명령을 `MISCONF` 오류로 거부하고, 공간이 생기면 스스로 풀린다
+- 파일 끝이 덜 쓰였거나 0 으로 채워졌으면 그 부분만 버리고 켠다. 덜 쓰인 부분은 `<파일>.damaged-<시각>` 에 남긴다
+- 중간이 손상됐으면 기동을 멈춘다. 다만 길이 값이 파일 끝을 넘게 깨지면 덜 쓰인 것과 구분되지 않아, 그 뒤를 모두 위 파일에 남기고 켠다
+- `seonmap.recover=true` 면 손상된 원본을 `<파일>.damaged-<시각>` 으로 남겨 두고 손상 앞까지 살린다. 그 뒤의 데이터는 버려진다
+- 디스크가 가득 차면 쓰기 명령을 `MISCONF` 오류로 거부하고, 공간이 생기면 최대 30초 안에 스스로 풀린다
 - 파일은 암호화하지 않으며 소유자만 읽을 수 있다
 
 ## 지원 명령
@@ -96,11 +90,22 @@ spring:
 
 메모리 상한과 자동 삭제가 없다. 만료 시간 없이 계속 쌓이는 키는 앱 메모리를 채우므로 TTL 을 지정한다.
 
+구독 메시지가 32MB 넘게 밀린 구독자는 연결을 끊는다. Redis 의 기본 한도와 같다.
+
 ## 테스트
 
-```bash
-./gradlew check
+앱의 테스트에서는 빈 포트와 메모리 저장을 쓴다. 컨텍스트가 여러 개 떠도 겹치지 않는다.
+
+```yaml
+spring:
+  data:
+    redis:
+      port: 0
+seonmap:
+  persistence: false
 ```
+
+seonMap 자체의 테스트는 `./gradlew check` 로 돌린다.
 
 ## 배포
 

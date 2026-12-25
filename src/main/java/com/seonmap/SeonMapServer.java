@@ -25,10 +25,10 @@ public final class SeonMapServer implements AutoCloseable {
     private SeonMapServer(ServerSocket socket, Engine engine, int maxClients) {
         this.socket = socket;
         this.engine = engine;
+        this.acceptor = new Acceptor(socket, engine, maxClients); // 정리 작업이 쓰므로 먼저 만든다
         this.maintenance = Executors.newSingleThreadScheduledExecutor(
                 Thread.ofPlatform().daemon().name("seonmap-maintenance").factory());
         this.maintenance.scheduleWithFixedDelay(this::maintain, 1, 1, TimeUnit.SECONDS);
-        this.acceptor = new Acceptor(socket, engine, maxClients);
     }
 
     public static SeonMapServer start(SeonMapConfig config) throws IOException {
@@ -43,16 +43,20 @@ public final class SeonMapServer implements AutoCloseable {
         try {
             bind(socket, address, config.port());
             if (config.file() != null) {
-                engine.open(config.file());
+                engine.open(config.file(), config.recover());
             }
-        } catch (IOException | RuntimeException e) {
-            socket.close();
+            SeonMapServer server = new SeonMapServer(socket, engine, config.maxClients());
+            LOGGER.log(Level.INFO, "seonMap 시작: " + config.host() + ":" + server.port()
+                    + (config.file() == null ? " (메모리 전용)" : " (파일 " + config.file().toAbsolutePath() + ")"));
+            return server;
+        } catch (Throwable e) {
+            try {
+                socket.close();
+            } finally {
+                engine.close();
+            }
             throw e;
         }
-        SeonMapServer server = new SeonMapServer(socket, engine, config.maxClients());
-        LOGGER.log(Level.INFO, "seonMap 시작: " + config.host() + ":" + server.port()
-                + (config.file() == null ? " (메모리 전용)" : " (파일 " + config.file().toAbsolutePath() + ")"));
-        return server;
     }
 
     private static void bind(ServerSocket socket, InetAddress address, int port) throws IOException {
@@ -60,7 +64,7 @@ public final class SeonMapServer implements AutoCloseable {
             socket.bind(new InetSocketAddress(address, port), 128);
         } catch (IOException e) {
             throw new IOException("seonMap 포트 " + port + " 을 열 수 없습니다. 다른 앱이나 Redis 가 쓰고 있다면 "
-                    + "spring.data.redis.port 를 바꾸세요", e);
+                    + "spring.data.redis.port 를 바꾸세요. 테스트에서는 spring.data.redis.port=0 이면 빈 포트를 고릅니다", e);
         }
     }
 
@@ -68,11 +72,20 @@ public final class SeonMapServer implements AutoCloseable {
         return socket.getLocalPort();
     }
 
+    /** 예외가 한 번이라도 새면 스케줄러가 다시 부르지 않으므로 전부 잡는다. */
     private void maintain() {
         try {
-            engine.maintain();
-        } catch (RuntimeException e) {
-            LOGGER.log(Level.ERROR, "seonMap 정리 작업 실패", e);
+            try {
+                engine.maintain();
+            } finally {
+                acceptor.closeStalled();
+            }
+        } catch (Throwable e) {
+            try {
+                LOGGER.log(Level.ERROR, "seonMap 정리 작업 실패", e);
+            } catch (Throwable ignored) {
+                // 메모리가 부족하면 로그도 실패할 수 있다
+            }
         }
     }
 

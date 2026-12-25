@@ -8,8 +8,10 @@ import com.seonmap.store.Database.Entry;
 import com.seonmap.store.Glob;
 
 import java.io.EOFException;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.RandomAccessFile;
 import java.lang.System.Logger.Level;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -38,6 +40,7 @@ public final class Engine implements AutoCloseable {
     private final List<AppendLog.Record> pending = new ArrayList<>();
     private final byte[] password;
 
+    private boolean hasPendingWrite = false;
     private AppendLog log;
     private Boolean isLoading = false;
     private Boolean isClosed = false;
@@ -95,6 +98,9 @@ public final class Engine implements AutoCloseable {
             } catch (RuntimeException e) {
                 LOGGER.log(Level.ERROR, "명령 처리 중 예상하지 못한 오류: " + args[0], e);
                 reply = new Reply.Failure("ERR internal error");
+            } catch (Error e) {
+                flushPending(); // 묶음에서 먼저 실행된 쓰기를 다음 명령의 결과와 섞지 않는다
+                throw e;
             }
             return flushPending() ? reply : persistenceFailure();
         } finally {
@@ -143,13 +149,23 @@ public final class Engine implements AutoCloseable {
 
     private Object run(Client client, Command command, Bytes[] args) {
         Call call = new Call(this, client, args);
-        Object reply = command.handler().run(call);
-        if (log != null) {
-            for (Bytes[] logged : call.commandsToLog()) {
-                pending.add(new AppendLog.Record(call.db.index, logged));
+        try {
+            Object reply = command.handler().run(call);
+            if (log != null) {
+                for (Bytes[] logged : call.commandsToLog()) {
+                    pending.add(new AppendLog.Record(call.db.index, logged));
+                    hasPendingWrite = true;
+                }
             }
+            return reply;
+        } catch (CommandException e) {
+            throw e;
+        } catch (RuntimeException | Error e) {
+            if (log != null && command.kind() == Command.Kind.WRITE) {
+                log.invalidate(); // 값만 바뀌고 기록은 남지 않았을 수 있다
+            }
+            throw e;
         }
-        return reply;
     }
 
     Object executeTransaction(Client client) {
@@ -183,14 +199,16 @@ public final class Engine implements AutoCloseable {
         return new Reply.Failure("MISCONF seonMap cannot write to its data file. Writes are disabled until it recovers.");
     }
 
+    /** 값을 바꾼 명령을 기록하지 못했으면 false. 만료된 키를 지운 기록만 실패했으면 명령의 실패가 아니다. */
     private boolean flushPending() {
         if (pending.isEmpty()) {
             return true;
         }
         try {
-            return log.append(pending);
+            return log.append(pending) || !hasPendingWrite;
         } finally {
             pending.clear();
+            hasPendingWrite = false;
         }
     }
 
@@ -288,17 +306,54 @@ public final class Engine implements AutoCloseable {
 
     // ---- 파일 ----
 
-    /** 파일을 읽어 복구하고 기록을 시작한다. */
+    /**
+     * @param completed 앞에서부터 끝까지 실행한 명령 수. 묶음은 하나로 센다
+     * @param end       그 명령들이 끝나는 위치
+     * @param damage    그다음을 실행할 수 없는 원인. 파일이 끝났거나 덜 쓰인 채 끝났으면 null
+     */
+    private record Replayed(long completed, long end, Exception damage) {
+    }
+
+    /** 파일의 from 부터 to 앞까지. */
+    private static final class Section extends FilterInputStream {
+        private long left;
+
+        Section(Path file, long from, long to) throws IOException {
+            super(Files.newInputStream(file));
+            in.skipNBytes(from);
+            left = to - from;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int b = left > 0 ? super.read() : -1;
+            left -= b < 0 ? 0 : 1;
+            return b;
+        }
+
+        @Override
+        public int read(byte[] buffer, int offset, int size) throws IOException {
+            int count = left > 0 ? super.read(buffer, offset, (int) Math.min(size, left)) : -1;
+            left -= Math.max(count, 0);
+            return count;
+        }
+    }
+
     public void open(Path file) throws IOException {
+        open(file, false);
+    }
+
+    /** 파일을 읽어 복구하고 기록을 시작한다. recover 면 파일이 손상돼도 그 앞까지만 살려서 연다. */
+    public void open(Path file, boolean recover) throws IOException {
         lock.lock();
         try {
             AppendLog opened = new AppendLog(file);
             try {
                 if (Files.exists(file)) {
-                    load(file);
+                    load(file, opened, recover);
                 }
                 opened.rewrite(databases);
-            } catch (IOException | RuntimeException e) {
+            } catch (Throwable e) {
                 opened.close();
                 throw e;
             }
@@ -308,41 +363,38 @@ public final class Engine implements AutoCloseable {
         }
     }
 
-    private void load(Path file) throws IOException {
-        Client loader = new Client(0) {
-            @Override
-            protected void push(Object message) {
-                // 복구 중에는 받을 사람이 없다
-            }
-        };
-        loader.authenticated = true;
+    private void load(Path file, AppendLog opened, boolean recover) throws IOException {
+        long length = contentLength(file);
+        long zeros = Files.size(file) - length;
+        if (zeros > 0) {
+            LOGGER.log(Level.WARNING, "seonMap 파일 끝에 채워진 0 을 버립니다: " + file + " (" + zeros + "바이트)");
+        }
         isLoading = true;
-        try (InputStream in = Files.newInputStream(file)) {
-            RespReader reader = new RespReader(in);
-            List<Bytes[]> transaction = null;
-            Bytes[] args;
-            while ((args = reader.read()) != null) {
-                String name = args.length == 0 ? "" : args[0].toString();
-                if (name.equals("MULTI")) {
-                    transaction = new ArrayList<>();
-                } else if (name.equals("EXEC") && transaction != null) {
-                    for (Bytes[] item : transaction) {
-                        replay(loader, item, file);
-                    }
-                    transaction = null;
-                } else if (transaction != null) {
-                    transaction.add(args);
-                } else {
-                    replay(loader, args, file);
+        try {
+            Replayed replayed = replay(file, length, Long.MAX_VALUE);
+            if (replayed.damage() != null) {
+                String reason = file + " (" + replayed.damage().getMessage() + ")";
+                if (!recover) {
+                    throw new IOException("seonMap 파일이 손상되어 열 수 없습니다: " + reason
+                            + ". seonmap.recover=true 로 켜면 손상 앞까지 살릴 수 있습니다", replayed.damage());
                 }
+                Path copy = opened.keepOriginal();
+                LOGGER.log(Level.WARNING, "seonMap 파일이 손상되어 그 앞까지만 살립니다: " + reason
+                        + ". 원본은 " + copy + " 에 남겼습니다");
+                // 묶음이 중간까지만 실행됐을 수 있어 비우고 손상 앞까지 다시 읽는다
+                for (Database db : databases) {
+                    db.entries.clear();
+                }
+                replay(file, length, replayed.completed());
+            } else if (replayed.end() < length) {
+                // 중간의 길이 값이 깨져도 덜 쓰인 것으로 보인다. 뒤의 멀쩡한 명령까지 버릴 수 있어 남겨 둔다
+                Path copy;
+                try (InputStream tail = new Section(file, replayed.end(), length)) {
+                    copy = opened.keepTail(tail);
+                }
+                LOGGER.log(Level.WARNING, "seonMap 파일 끝의 덜 쓰인 " + (length - replayed.end())
+                        + "바이트를 버립니다: " + file + ". 버린 부분은 " + copy + " 에 남겼습니다");
             }
-            if (transaction != null) {
-                LOGGER.log(Level.WARNING, "seonMap 파일 끝의 덜 쓰인 묶음을 버립니다: " + file);
-            }
-        } catch (EOFException e) {
-            LOGGER.log(Level.WARNING, "seonMap 파일 끝의 덜 쓰인 명령을 버립니다: " + file);
-        } catch (RespReader.ProtocolException e) {
-            throw new IOException("seonMap 파일이 손상되어 열 수 없습니다: " + file + " (" + e.getMessage() + ")", e);
         } finally {
             isLoading = false;
         }
@@ -351,11 +403,69 @@ public final class Engine implements AutoCloseable {
         }
     }
 
-    private void replay(Client loader, Bytes[] args, Path file) throws IOException {
-        try {
-            run(loader, resolve(loader, args), args);
-        } catch (RuntimeException e) {
-            throw new IOException("seonMap 파일의 명령을 복구할 수 없습니다: " + file + " (" + e.getMessage() + ")", e);
+    /** 앞에서부터 limit 개까지 실행한다. */
+    private Replayed replay(Path file, long length, long limit) throws IOException {
+        Client loader = new Client(0) {
+            @Override
+            protected void push(Object message) {
+                // 복구 중에는 받을 사람이 없다
+            }
+        };
+        loader.authenticated = true;
+        long completed = 0;
+        long end = 0;
+        try (Section in = new Section(file, 0, length)) {
+            RespReader reader = new RespReader(in);
+            List<Bytes[]> transaction = null;
+            Bytes[] args;
+            while (completed < limit && (args = reader.read()) != null) {
+                String name = args.length == 0 ? "" : args[0].toString();
+                if (name.equals("MULTI")) {
+                    if (transaction != null) {
+                        throw new RespReader.ProtocolException("MULTI without EXEC");
+                    }
+                    transaction = new ArrayList<>();
+                } else if (transaction != null && !name.equals("EXEC")) {
+                    resolve(loader, args); // EXEC 가 깨졌으면 여기서 걸린다. 넘어가면 뒤의 명령이 모두 묶음에 쌓인다
+                    transaction.add(args);
+                } else {
+                    for (Bytes[] item : transaction != null ? transaction : List.<Bytes[]>of(args)) {
+                        run(loader, resolve(loader, item), item);
+                    }
+                    transaction = null;
+                    completed++;
+                    end = length - in.left - reader.buffered();
+                }
+            }
+        } catch (EOFException ignored) {
+            // 덜 쓰인 명령. end 뒤에 남은 것으로 알 수 있다
+        } catch (RespReader.ProtocolException | RuntimeException e) {
+            return new Replayed(completed, end, e);
+        }
+        return new Replayed(completed, end, null);
+    }
+
+    /**
+     * 끝에 이어진 0 을 뺀 길이. 정상 파일은 CRLF 로 끝나므로 끝의 0 은 데이터가 아니다.
+     * 전원이 꺼지면 크기만 늘어나고 내용은 0 인 채로 남는 파일시스템이 있다.
+     */
+    private static long contentLength(Path file) throws IOException {
+        try (RandomAccessFile in = new RandomAccessFile(file.toFile(), "r")) {
+            byte[] block = new byte[64 * 1024];
+            long end = in.length();
+            while (end > 0) {
+                int size = (int) Math.min(block.length, end);
+                in.seek(end - size);
+                in.readFully(block, 0, size);
+                while (size > 0 && block[size - 1] == 0) {
+                    size--;
+                    end--;
+                }
+                if (size > 0) {
+                    break;
+                }
+            }
+            return end;
         }
     }
 
@@ -407,10 +517,13 @@ public final class Engine implements AutoCloseable {
             }
             isClosed = true;
             if (log != null) {
-                if (log.failed()) {
-                    rewrite(log);
+                try {
+                    if (log.failed()) {
+                        rewrite(log);
+                    }
+                } finally {
+                    log.close(); // 파일 잠금이 남으면 같은 JVM 에서 다시 열 수 없다
                 }
-                log.close();
             }
         } finally {
             lock.unlock();

@@ -3,8 +3,7 @@
     {
       "name": "seonmap.enabled",
       "type": "java.lang.Boolean",
-      "description": "seonMap 을 앱과 함께 켤지 여부. 진짜 Redis 를 쓸 때는 false.",
-      "defaultValue": true
+      "description": "seonMap 을 앱과 함께 켤지 여부. 지정하지 않으면 spring.data.redis 의 host 나 url 이 다른 서버를 가리키거나 sentinel, cluster, masterreplica 설정이 있을 때만 꺼진다. true 면 항상 켠다."
     },
     {
       "name": "seonmap.host",
@@ -15,7 +14,7 @@
     {
       "name": "seonmap.port",
       "type": "java.lang.Integer",
-      "description": "받을 포트. 지정하지 않으면 spring.data.redis.port, 그것도 없으면 6379."
+      "description": "받을 포트. 지정하지 않으면 spring.data.redis.port, 그것도 없으면 6379. 0 이면 빈 포트를 고르며, spring.data.redis.url 과는 함께 쓸 수 없다."
     },
     {
       "name": "seonmap.password",
@@ -33,6 +32,12 @@
       "type": "java.lang.String",
       "description": "저장 파일 경로. 앱마다 달라야 한다.",
       "defaultValue": "./data/seonmap.aof"
+    },
+    {
+      "name": "seonmap.recover",
+      "type": "java.lang.Boolean",
+      "description": "파일이 손상됐을 때 원본을 옆에 남기고 손상 앞까지만 살려서 켤지 여부. false 면 기동을 거부한다.",
+      "defaultValue": false
     },
     {
       "name": "seonmap.max-clients",

@@ -3,9 +3,8 @@ plugins {
     id 'maven-publish'
 }
 
-// zest 의 mavenLocal 필터(com.seon 과 하위 그룹)를 그대로 통과하는 그룹
 group = 'com.seon'
-version = '1.0.0'
+version = '1.0.1'
 
 java {
     toolchain {

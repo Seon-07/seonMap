@@ -23,6 +23,7 @@ import java.io.IOException;
 import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -35,6 +36,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** 의존성과 spring.data.redis 설정만으로 실제 Lettuce 가 붙는지 확인한다. */
@@ -183,5 +185,71 @@ class SpringDataRedisTest {
         assertNotNull(context.getBean(SeonMapServer.class));
         redis.opsForValue().set("a", "b");
         assertFalse(Files.exists(unused));
+    }
+
+    private boolean isRunning(String... extra) {
+        context.close();
+        open(extra);
+        return !context.getBeansOfType(SeonMapServer.class).isEmpty();
+    }
+
+    @Test
+    @DisplayName("연결 설정이 다른 서버를 가리키면 직접 켜지 않는 한 켜지 않는다")
+    void remoteRedis() {
+        assertFalse(isRunning("--spring.data.redis.host=redis.example.com"));
+        assertFalse(isRunning("--spring.data.redis.url=redis://user:secret@redis.example.com:6379"));
+        assertFalse(isRunning("--spring.data.redis.host=localhost", "--spring.data.redis.url=redis://10.0.0.5:6379"));
+        assertFalse(isRunning("--spring.data.redis.sentinel.master=main",
+                "--spring.data.redis.sentinel.nodes=10.0.0.5:26379"));
+        assertFalse(isRunning("--spring.data.redis.cluster.nodes=10.0.0.5:7000,10.0.0.6:7000"));
+        assertFalse(isRunning("--spring.data.redis.cluster.nodes[0]=10.0.0.5:7000"));
+        assertFalse(isRunning("--spring.data.redis.masterreplica.nodes=10.0.0.5:6379,10.0.0.6:6379"));
+        assertFalse(isRunning("--spring.data.redis.masterreplica.nodes[0]=10.0.0.5:6379"));
+
+        assertTrue(isRunning("--spring.data.redis.host=redis.example.com", "--seonmap.enabled=true"));
+        assertTrue(isRunning("--spring.data.redis.host=redis.example.com", "--seonmap.host=127.0.0.1"));
+        assertTrue(isRunning("--spring.data.redis.host=127.0.0.1"));
+        assertTrue(isRunning("--spring.data.redis.host=::1"));
+        assertTrue(isRunning("--spring.data.redis.host=0:0:0:0:0:0:0:1"));
+        assertTrue(isRunning("--spring.data.redis.url=redis://[::1]:" + port));
+        assertTrue(isRunning("--spring.data.redis.url=redis://LOCALHOST:" + port));
+    }
+
+    @Test
+    @DisplayName("포트를 0 으로 두면 컨텍스트마다 빈 포트로 따로 뜬다")
+    void freePort() {
+        context.close();
+        port = 0;
+        open("--seonmap.persistence=false");
+        String[] args = {"--spring.data.redis.port=6379", "--seonmap.port=0", "--seonmap.persistence=false"};
+        try (ConfigurableApplicationContext other = SpringApplication.run(App.class, args)) {
+            StringRedisTemplate otherRedis = other.getBean(StringRedisTemplate.class);
+            redis.opsForValue().set("k", "first");
+            assertNull(otherRedis.opsForValue().get("k"));
+            otherRedis.opsForValue().set("k", "second");
+            assertEquals("first", redis.opsForValue().get("k"));
+            assertEquals("second", otherRedis.opsForValue().get("k"));
+        }
+    }
+
+    @Test
+    @DisplayName("url 을 쓰면서 빈 포트를 고르게 하면 이유를 알리고 멈춘다")
+    void freePortWithUrl() {
+        String[] args = {"--spring.data.redis.url=redis://user:secret@localhost:6379", "--spring.data.redis.port=0",
+                "--seonmap.persistence=false"};
+        IllegalStateException error = assertThrows(IllegalStateException.class,
+                () -> SpringApplication.run(App.class, args).close());
+        assertTrue(error.getMessage().contains("spring.data.redis.url"), error.getMessage());
+        assertFalse(error.getMessage().contains("secret"), error.getMessage());
+    }
+
+    @Test
+    @DisplayName("recover 를 켜면 손상된 파일로도 켜진다")
+    void recover() throws IOException {
+        redis.opsForValue().set("k", "v");
+        context.close();
+        Files.writeString(dir.resolve("app.aof"), "garbage", StandardOpenOption.APPEND);
+        open("--seonmap.recover=true");
+        assertEquals("v", redis.opsForValue().get("k"));
     }
 }
